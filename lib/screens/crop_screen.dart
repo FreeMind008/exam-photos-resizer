@@ -1,13 +1,103 @@
 import 'dart:math' as math;
-import 'dart:typed_data';
-import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:image/image.dart' as img;
 
 import '../data/app_strings.dart';
 
+/// Pure-Dart crop helper (runs safely in a background isolate with zero GPU readback).
+/// Guarantees zero Impeller/Vulkan framebuffer corruption on Android devices.
+Uint8List cropImageBytes({
+  required Uint8List sourceBytes,
+  required int x,
+  required int y,
+  required int width,
+  required int height,
+  int maxOutputSide = 1800,
+}) {
+  final decoded = img.decodeImage(sourceBytes);
+  if (decoded == null) {
+    throw const FormatException('Could not decode image for cropping.');
+  }
+  final oriented = img.bakeOrientation(decoded);
+
+  final safeX = x.clamp(0, oriented.width - 1);
+  final safeY = y.clamp(0, oriented.height - 1);
+  final safeW = width.clamp(1, oriented.width - safeX);
+  final safeH = height.clamp(1, oriented.height - safeY);
+
+  var cropped = img.copyCrop(
+    oriented,
+    x: safeX,
+    y: safeY,
+    width: safeW,
+    height: safeH,
+  );
+
+  // Flatten alpha onto pure white for clean exam uploads.
+  if (cropped.hasAlpha) {
+    final bg = img.Image(width: cropped.width, height: cropped.height);
+    img.fill(bg, color: img.ColorRgb8(255, 255, 255));
+    cropped = img.compositeImage(bg, cropped);
+  }
+
+  final longSide = math.max(cropped.width, cropped.height);
+  if (maxOutputSide > 0 && longSide > maxOutputSide) {
+    final scale = maxOutputSide / longSide;
+    cropped = img.copyResize(
+      cropped,
+      width: math.max(16, (cropped.width * scale).round()),
+      height: math.max(16, (cropped.height * scale).round()),
+      interpolation: img.Interpolation.average,
+    );
+  }
+
+  return Uint8List.fromList(img.encodePng(cropped));
+}
+
+Map<String, Object> _prepareImageWorker(Uint8List rawBytes) {
+  final decoded = img.decodeImage(rawBytes);
+  if (decoded == null) {
+    throw const FormatException('Could not decode image.');
+  }
+  final oriented = img.bakeOrientation(decoded);
+  // Normalize large photos once (max 2000px) so pan/zoom & cropping stay fast and exact.
+  final longSide = math.max(oriented.width, oriented.height);
+  final prepared = longSide > 2000
+      ? img.copyResize(
+          oriented,
+          width: oriented.width >= oriented.height
+              ? 2000
+              : (oriented.width * 2000 / oriented.height).round(),
+          height: oriented.height > oriented.width
+              ? 2000
+              : (oriented.height * 2000 / oriented.width).round(),
+          interpolation: img.Interpolation.average,
+        )
+      : oriented;
+
+  final bytes = Uint8List.fromList(img.encodePng(prepared));
+  return {
+    'bytes': bytes,
+    'width': prepared.width,
+    'height': prepared.height,
+  };
+}
+
+Uint8List _cropWorker(Map<String, Object> args) {
+  return cropImageBytes(
+    sourceBytes: args['bytes'] as Uint8List,
+    x: args['x'] as int,
+    y: args['y'] as int,
+    width: args['w'] as int,
+    height: args['h'] as int,
+    maxOutputSide: 1800,
+  );
+}
+
 /// Interactive pan/zoom crop screen locked to the preset's exact aspect ratio.
-/// Crops directly from the full-resolution source image (no blurry screenshot capture).
+/// Uses 100% pure-Dart CPU cropping (never ui.Picture.toImage) to avoid GPU artifacts.
 class CropScreen extends StatefulWidget {
   const CropScreen({
     super.key,
@@ -26,10 +116,13 @@ class CropScreen extends StatefulWidget {
 
 class _CropScreenState extends State<CropScreen> {
   final TransformationController _txController = TransformationController();
-  ui.Image? _decodedImage;
+  Uint8List? _orientedBytes;
+  int _imgWidth = 0;
+  int _imgHeight = 0;
   Size _cropBoxSize = Size.zero;
   Size _baseImageDisplaySize = Size.zero;
   bool _saving = false;
+  bool _initialCentered = false;
 
   @override
   void initState() {
@@ -38,27 +131,42 @@ class _CropScreenState extends State<CropScreen> {
   }
 
   Future<void> _loadImage() async {
-    final codec = await ui.instantiateImageCodec(widget.imageBytes);
-    final frame = await codec.getNextFrame();
-    if (!mounted) {
-      frame.image.dispose();
-      return;
+    try {
+      final result = await compute(_prepareImageWorker, widget.imageBytes);
+      if (!mounted) return;
+      setState(() {
+        _orientedBytes = result['bytes'] as Uint8List;
+        _imgWidth = result['width'] as int;
+        _imgHeight = result['height'] as int;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not open image: $e')),
+      );
+      Navigator.pop(context);
     }
-    setState(() {
-      _decodedImage = frame.image;
-    });
   }
 
   @override
   void dispose() {
     _txController.dispose();
-    _decodedImage?.dispose();
     super.dispose();
   }
 
+  void _centerInitialImage(Size box, Size disp) {
+    final dx = (box.width - disp.width) / 2.0;
+    final dy = (box.height - disp.height) / 2.0;
+    _txController.value = Matrix4.translationValues(dx, dy, 0);
+  }
+
   Future<void> _applyCrop() async {
-    final img = _decodedImage;
-    if (img == null || _cropBoxSize == Size.zero || _baseImageDisplaySize == Size.zero) {
+    final bytes = _orientedBytes;
+    if (bytes == null ||
+        _imgWidth == 0 ||
+        _imgHeight == 0 ||
+        _cropBoxSize == Size.zero ||
+        _baseImageDisplaySize == Size.zero) {
       return;
     }
     setState(() => _saving = true);
@@ -66,69 +174,42 @@ class _CropScreenState extends State<CropScreen> {
     try {
       // Map the crop box (0,0 -> cropBoxSize) back through InteractiveViewer's matrix
       // into the unscaled child widget coordinate space.
-      final matrix = _txController.value;
-      final inv = Matrix4.inverted(matrix);
-
-      final topLeftInChild =
-          MatrixUtils.transformPoint(inv, Offset.zero);
+      final inv = Matrix4.inverted(_txController.value);
+      final topLeftInChild = MatrixUtils.transformPoint(inv, Offset.zero);
       final bottomRightInChild = MatrixUtils.transformPoint(
         inv,
         Offset(_cropBoxSize.width, _cropBoxSize.height),
       );
 
-      final scaleX = img.width / _baseImageDisplaySize.width;
-      final scaleY = img.height / _baseImageDisplaySize.height;
+      final scaleX = _imgWidth / _baseImageDisplaySize.width;
+      final scaleY = _imgHeight / _baseImageDisplaySize.height;
 
-      var srcLeft = (topLeftInChild.dx * scaleX).clamp(0.0, img.width.toDouble());
-      var srcTop = (topLeftInChild.dy * scaleY).clamp(0.0, img.height.toDouble());
+      var srcLeft = (topLeftInChild.dx * scaleX).clamp(0.0, _imgWidth.toDouble());
+      var srcTop = (topLeftInChild.dy * scaleY).clamp(0.0, _imgHeight.toDouble());
       var srcRight =
-          (bottomRightInChild.dx * scaleX).clamp(0.0, img.width.toDouble());
+          (bottomRightInChild.dx * scaleX).clamp(0.0, _imgWidth.toDouble());
       var srcBottom =
-          (bottomRightInChild.dy * scaleY).clamp(0.0, img.height.toDouble());
+          (bottomRightInChild.dy * scaleY).clamp(0.0, _imgHeight.toDouble());
 
-      if (srcRight - srcLeft < 2) {
+      if (srcRight - srcLeft < 4) {
         srcLeft = 0;
-        srcRight = img.width.toDouble();
+        srcRight = _imgWidth.toDouble();
       }
-      if (srcBottom - srcTop < 2) {
+      if (srcBottom - srcTop < 4) {
         srcTop = 0;
-        srcBottom = img.height.toDouble();
+        srcBottom = _imgHeight.toDouble();
       }
 
-      final cropW = (srcRight - srcLeft).round().clamp(1, img.width);
-      final cropH = (srcBottom - srcTop).round().clamp(1, img.height);
+      final croppedBytes = await compute(_cropWorker, <String, Object>{
+        'bytes': bytes,
+        'x': srcLeft.round(),
+        'y': srcTop.round(),
+        'w': (srcRight - srcLeft).round(),
+        'h': (srcBottom - srcTop).round(),
+      });
 
-      // Cap intermediate PNG size at 1800px long side for fast mobile processing.
-      final maxSide = math.max(cropW, cropH);
-      final downscale = maxSide > 1800 ? 1800.0 / maxSide : 1.0;
-      final outW = math.max(16, (cropW * downscale).round());
-      final outH = math.max(16, (cropH * downscale).round());
-
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(
-        recorder,
-        Rect.fromLTWH(0, 0, outW.toDouble(), outH.toDouble()),
-      );
-      canvas.drawRect(
-        Rect.fromLTWH(0, 0, outW.toDouble(), outH.toDouble()),
-        Paint()..color = Colors.white,
-      );
-      canvas.drawImageRect(
-        img,
-        Rect.fromLTWH(srcLeft, srcTop, cropW.toDouble(), cropH.toDouble()),
-        Rect.fromLTWH(0, 0, outW.toDouble(), outH.toDouble()),
-        Paint()..filterQuality = FilterQuality.high,
-      );
-
-      final picture = recorder.endRecording();
-      final croppedImg = await picture.toImage(outW, outH);
-      final data =
-          await croppedImg.toByteData(format: ui.ImageByteFormat.png);
-      croppedImg.dispose();
-      picture.dispose();
-
-      if (data != null && mounted) {
-        Navigator.pop(context, data.buffer.asUint8List());
+      if (mounted) {
+        Navigator.pop(context, croppedBytes);
       }
     } catch (e) {
       if (mounted) {
@@ -144,7 +225,7 @@ class _CropScreenState extends State<CropScreen> {
   @override
   Widget build(BuildContext context) {
     final s = widget.strings;
-    final img = _decodedImage;
+    final bytes = _orientedBytes;
 
     return Scaffold(
       backgroundColor: const Color(0xFF101817),
@@ -154,12 +235,16 @@ class _CropScreenState extends State<CropScreen> {
         title: Text(s.cropTitle),
         actions: [
           TextButton(
-            onPressed: () => _txController.value = Matrix4.identity(),
+            onPressed: () {
+              if (_cropBoxSize != Size.zero && _baseImageDisplaySize != Size.zero) {
+                _centerInitialImage(_cropBoxSize, _baseImageDisplaySize);
+              }
+            },
             child: Text(s.reset, style: const TextStyle(color: Colors.tealAccent)),
           ),
         ],
       ),
-      body: img == null
+      body: bytes == null
           ? const Center(child: CircularProgressIndicator())
           : Column(
               children: [
@@ -185,7 +270,7 @@ class _CropScreenState extends State<CropScreen> {
                       _cropBoxSize = Size(boxW, boxH);
 
                       // Cover-size the image inside the crop box at scale = 1.0.
-                      final imgRatio = img.width / img.height;
+                      final imgRatio = _imgWidth / _imgHeight;
                       double dispW;
                       double dispH;
                       if (imgRatio > widget.aspectRatio) {
@@ -196,6 +281,11 @@ class _CropScreenState extends State<CropScreen> {
                         dispH = dispW / imgRatio;
                       }
                       _baseImageDisplaySize = Size(dispW, dispH);
+
+                      if (!_initialCentered) {
+                        _initialCentered = true;
+                        _centerInitialImage(_cropBoxSize, _baseImageDisplaySize);
+                      }
 
                       return Center(
                         child: Container(
@@ -226,9 +316,10 @@ class _CropScreenState extends State<CropScreen> {
                                   child: SizedBox(
                                     width: dispW,
                                     height: dispH,
-                                    child: RawImage(
-                                      image: img,
+                                    child: Image.memory(
+                                      bytes,
                                       fit: BoxFit.fill,
+                                      gaplessPlayback: true,
                                     ),
                                   ),
                                 ),

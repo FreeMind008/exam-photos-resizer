@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -7,36 +8,58 @@ import '../models/exam_preset.dart';
 import 'image_processor.dart';
 
 class FileSaver {
-  /// Saves processed bytes to a user-accessible PhotoFit folder when permitted,
-  /// falling back to the app documents directory.
-  static Future<String> saveToDevice(ProcessResult result) async {
-    final fileName = result.suggestedFileName;
-    final candidates = <Directory>[];
+  static const MethodChannel _channel =
+      MethodChannel('com.examphotos.resizer/file_saver');
 
+  /// Saves directly into the top-level public `Downloads/` folder via MediaStore
+  /// on Android 10+ so the file appears immediately in Files, Downloads, Gallery,
+  /// and browser upload pickers.
+  static Future<String> saveToDownloads(ProcessResult result) async {
     if (Platform.isAndroid) {
-      candidates.add(Directory('/storage/emulated/0/Download/ExamPhotos'));
-      final ext = await getExternalStorageDirectory();
-      if (ext != null) {
-        candidates.add(Directory('${ext.path}/ExamPhotos'));
+      final label = await _channel.invokeMethod<String>(
+        'saveToDownloads',
+        <String, Object>{
+          'bytes': result.bytes,
+          'fileName': result.suggestedFileName,
+          'mimeType': result.format.mimeType,
+        },
+      );
+      if (label != null && label.isNotEmpty) {
+        return label;
       }
     }
-    final docs = await getApplicationDocumentsDirectory();
-    candidates.add(Directory('${docs.path}/ExamPhotos'));
 
-    Object? lastError;
-    for (final dir in candidates) {
-      try {
-        if (!await dir.exists()) {
-          await dir.create(recursive: true);
-        }
-        final target = await _uniqueFile(dir, fileName);
-        await target.writeAsBytes(result.bytes, flush: true);
-        return target.path;
-      } catch (e) {
-        lastError = e;
-      }
+    // Fallback for non-Android platforms.
+    final docs = await getApplicationDocumentsDirectory();
+    final target = await _uniqueFile(docs, result.suggestedFileName);
+    await target.writeAsBytes(result.bytes, flush: true);
+    return target.path;
+  }
+
+  /// Opens the native system "Save As" dialog so the user can choose the exact
+  /// folder and filename. Returns null if the user cancels.
+  static Future<String?> saveWithPicker(ProcessResult result) async {
+    if (Platform.isAndroid) {
+      return _channel.invokeMethod<String>(
+        'saveWithPicker',
+        <String, Object>{
+          'bytes': result.bytes,
+          'fileName': result.suggestedFileName,
+          'mimeType': result.format.mimeType,
+        },
+      );
     }
-    throw lastError ?? FileSystemException('Unable to save file');
+    return saveToDownloads(result);
+  }
+
+  /// Opens the Android Downloads viewer so the user can locate their file instantly.
+  static Future<bool> openDownloads() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('openDownloads') ?? false;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Writes to a temporary file and opens the native share sheet.
@@ -53,7 +76,8 @@ class FileSaver {
             name: result.suggestedFileName,
           ),
         ],
-        text: 'Resized with Exam Photos Resizer (${result.widthPx}×${result.heightPx} px, '
+        text:
+            'Resized with Exam Photos Resizer (${result.widthPx}×${result.heightPx} px, '
             '${result.fileSizeKb.toStringAsFixed(1)} KB)',
       ),
     );

@@ -4,9 +4,11 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:photofit/models/exam_preset.dart';
+import 'package:photofit/screens/crop_screen.dart';
 import 'package:photofit/services/background_corrector.dart';
 import 'package:photofit/services/dpi_metadata.dart';
 import 'package:photofit/services/image_processor.dart';
+import 'package:photofit/services/stamp_renderer.dart';
 
 Uint8List _makeTestPhoto({int width = 800, int height = 1000}) {
   final photo = img.Image(width: width, height: height);
@@ -176,6 +178,56 @@ void main() {
       final corner = out.getPixel(5, 5);
       expect(corner.r, greaterThan(230));
       expect(corner.b, greaterThan(210));
+    });
+  });
+
+  group('Pure-Dart Crop & Stamp', () {
+    test('cropImageBytes returns exact region without corruption', () {
+      final canvas = img.Image(width: 400, height: 400);
+      img.fill(canvas, color: img.ColorRgb8(255, 0, 0));
+      img.fillRect(
+        canvas,
+        x1: 100,
+        y1: 100,
+        x2: 299,
+        y2: 299,
+        color: img.ColorRgb8(0, 180, 90),
+      );
+      final png = Uint8List.fromList(img.encodePng(canvas));
+
+      final cropped = cropImageBytes(
+        sourceBytes: png,
+        x: 100,
+        y: 100,
+        width: 200,
+        height: 200,
+      );
+      final out = img.decodePng(cropped)!;
+      expect(out.width, 200);
+      expect(out.height, 200);
+      final center = out.getPixel(100, 100);
+      expect(center.r, 0);
+      expect(center.g, 180);
+      expect(center.b, 90);
+    });
+
+    test('StampRenderer adds crisp white Name & Date strip at bottom', () {
+      final src = _makeTestPhoto(width: 600, height: 800);
+      final stamped = StampRenderer.applyNameDateStampSync(
+        sourceImageBytes: src,
+        targetWidthPx: 150,
+        targetHeightPx: 200,
+        name: 'ARJUN K P',
+        dateText: '25-12-2026',
+      );
+      final out = img.decodePng(stamped)!;
+      expect(out.width, 600);
+      expect(out.height, 800);
+      // Bottom corner must be pure white strip background.
+      final stripCorner = out.getPixel(5, out.height - 5);
+      expect(stripCorner.r, 255);
+      expect(stripCorner.g, 255);
+      expect(stripCorner.b, 255);
     });
   });
 }

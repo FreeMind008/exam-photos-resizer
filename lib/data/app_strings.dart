@@ -123,4 +123,20 @@ class AppStrings {
   String get bgResetSeed => isMl ? 'ഓട്ടോ' : 'Auto';
   String get bgProcessing => isMl ? 'ശരിയാക്കുന്നു...' : 'Updating...';
   String get resetPhotoEdits => isMl ? 'എഡിറ്റ് റീസെറ്റ്' : 'Reset Edits';
+
+  // Save location popup
+  String get saveWhereTitle =>
+      isMl ? 'എവിടെ സേവ് ചെയ്യണം?' : 'Where do you want to save?';
+  String get saveDirectDownloads =>
+      isMl ? 'Downloads-ൽ നേരിട്ട് സേവ് ചെയ്യുക' : 'Save directly to Downloads';
+  String get saveDirectDownloadsSub => isMl
+      ? 'Files → Downloads-ൽ ഉടൻ കാണാം, അപ്‌ലോഡ് ചെയ്യുമ്പോൾ എളുപ്പത്തിൽ കിട്ടും'
+      : 'Appears immediately in Downloads & browser upload pickers';
+  String get saveChooseFolder =>
+      isMl ? 'ഫോൾഡർ തിരഞ്ഞെടുക്കുക (Save As)' : 'Choose folder & name (Save As)';
+  String get saveChooseFolderSub => isMl
+      ? 'നിങ്ങൾക്ക് ഇഷ്ടമുള്ള ഫോൾഡറും ഫയൽ പേരും തിരഞ്ഞെടുക്കാം'
+      : 'Pick any folder (Downloads, Drive, Documents, etc.)';
+  String get openDownloads => isMl ? 'Downloads തുറക്കുക' : 'Open Downloads';
+  String get savedInLocation => isMl ? 'സേവ് ചെയ്ത സ്ഥലം:' : 'Saved at:';
 }

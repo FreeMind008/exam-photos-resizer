@@ -5,6 +5,8 @@ import '../models/exam_preset.dart';
 import '../services/file_saver.dart';
 import '../services/image_processor.dart';
 
+enum _SaveChoice { downloads, picker }
+
 class ResultSheet extends StatefulWidget {
   const ResultSheet({
     super.key,
@@ -22,16 +24,100 @@ class ResultSheet extends StatefulWidget {
 class _ResultSheetState extends State<ResultSheet> {
   bool _saving = false;
   bool _sharing = false;
-  String? _savedPath;
+  String? _savedLabel;
+  bool _savedToDownloads = false;
 
-  Future<void> _save() async {
+  Future<void> _saveWithChoice() async {
+    final s = widget.strings;
+    final choice = await showModalBottomSheet<_SaveChoice>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                s.saveWhereTitle,
+                style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 12),
+              Card(
+                elevation: 0,
+                color: Colors.teal.shade50,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(color: Colors.teal.shade200),
+                ),
+                child: ListTile(
+                  leading: CircleAvatar(
+                    backgroundColor: Colors.teal.shade700,
+                    foregroundColor: Colors.white,
+                    child: const Icon(Icons.download_done_rounded),
+                  ),
+                  title: Text(
+                    s.saveDirectDownloads,
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: Text(
+                    s.saveDirectDownloadsSub,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  onTap: () => Navigator.pop(ctx, _SaveChoice.downloads),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Card(
+                elevation: 0,
+                color: Colors.grey.shade100,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: BorderSide(color: Colors.grey.shade300),
+                ),
+                child: ListTile(
+                  leading: CircleAvatar(
+                    backgroundColor: Colors.grey.shade800,
+                    foregroundColor: Colors.white,
+                    child: const Icon(Icons.folder_open_rounded),
+                  ),
+                  title: Text(
+                    s.saveChooseFolder,
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: Text(
+                    s.saveChooseFolderSub,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  onTap: () => Navigator.pop(ctx, _SaveChoice.picker),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    if (choice == null || !mounted) return;
+
     setState(() => _saving = true);
     try {
-      final path = await FileSaver.saveToDevice(widget.result);
-      if (mounted) {
-        setState(() => _savedPath = path);
+      String? label;
+      if (choice == _SaveChoice.downloads) {
+        label = await FileSaver.saveToDownloads(widget.result);
+      } else {
+        label = await FileSaver.saveWithPicker(widget.result);
+      }
+      if (mounted && label != null) {
+        setState(() {
+          _savedLabel = label;
+          _savedToDownloads = choice == _SaveChoice.downloads;
+        });
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('${widget.strings.savedSuccess} $path')),
+          SnackBar(content: Text('${s.savedInLocation} $label')),
         );
       }
     } catch (e) {
@@ -232,21 +318,62 @@ class _ResultSheetState extends State<ResultSheet> {
                 ],
               ),
             ],
-            if (_savedPath != null) ...[
-              const SizedBox(height: 10),
+            if (_savedLabel != null) ...[
+              const SizedBox(height: 12),
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.all(10),
+                padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
                   color: Colors.teal.shade50,
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: Colors.teal.shade200),
                 ),
-                child: Text(
-                  '${s.savedSuccess}\n$_savedPath',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: Colors.teal.shade900,
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(Icons.folder_outlined,
+                            color: Colors.teal.shade800, size: 18),
+                        const SizedBox(width: 6),
+                        Text(
+                          s.savedInLocation,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.teal.shade900,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _savedLabel!,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.teal.shade900,
+                      ),
+                    ),
+                    if (_savedToDownloads) ...[
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          onPressed: FileSaver.openDownloads,
+                          icon: const Icon(Icons.open_in_new, size: 16),
+                          label: Text(s.openDownloads),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
             ],
@@ -255,7 +382,7 @@ class _ResultSheetState extends State<ResultSheet> {
               children: [
                 Expanded(
                   child: OutlinedButton.icon(
-                    onPressed: _saving ? null : _save,
+                    onPressed: _saving ? null : _saveWithChoice,
                     icon: _saving
                         ? const SizedBox(
                             width: 16,
